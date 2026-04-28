@@ -1,0 +1,184 @@
+---
+title: "NYC Gun Violence Temporal Analysis"
+output:
+  html_document:
+    df_print: paged
+  pdf_document: default
+  word_document: default
+date: "2026-04-13"
+---
+
+## Introduction
+This report demonstrates a reproducible data modeling workflow in R using publicly available New York City shooting incident data. The analysis walks through data ingestion, cleaning, transformation, visualization and statistical modeling with the goal of identifying temporal trends and generating a short term forecast.
+
+The primary focus is modeling how the monthly total number of shooting victims has changed over time. While this analysis highlights some observable patterns, it is only intended to be an exploratory exercise rather than a causal investigation.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::include_graphics("NYPD_Schema.png")
+rm(list = ls())
+```
+
+## Importing Data
+This analysis uses two libraries `tidyverse` and `MASS`, which are both available natively in R environments. The `tidyverse` package includes `lubridate` for handling date values and no longer needs to be loaded separately. The `MASS` package (an acronym for the textbook "Modern Applied Statistics with S") provides additional functions for statistical modeling.
+
+The report utilizes a historical shooting incident dataset from the city of New York (<https://catalog.data.gov/dataset/archived_nypd-shooting-incident-data-historic>) where each row represents a shooting incident victim. Unique `INCIDENT_KEY` values identity incidents but may appear multiple times if multiple victims were involved in one incident. Detailed metadata, including a data dictionary and footnotes, are available through the NYC Open Data Portal landing page (<https://data.cityofnewyork.us/d/833y-fsy8>). The dataset is imported using the `read_csv()` function and source url.
+
+```{r import}
+library(MASS)
+#library(lubridate)
+library(tidyverse)
+
+historic_csv <- read.csv("https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv")
+```
+
+As of February 2026, the original consolidated dataset has been archived. For future research, the data is now being distributed across three related datasets:
+
+  1) Shooting incidents (<https://catalog.data.gov/dataset/shootings-2006-present>)
+  2) Shooting victims (<https://catalog.data.gov/dataset/nypd-shooting-victims>)
+  3) Shooting offenders (<https://catalog.data.gov/dataset/nypd-shooting-offenders>)
+
+Although these datasets are not directly used in this analysis, the schema provides some useful contextual information.
+
+![Figure 1. Updated NYPD Data Schema for future considerations](NYPD_Schema.png)
+
+## Tidying Data
+The historic shooting incident dataset contains 21 columns with a mix of categorical and numerical variables. While several variables are noteworthy, the analysis primarily focuses on occurrence dates.
+
+Numerical variables include:
+
+- INCIDENT_KEY: Randomly generated ID
+- Latitude: GPS Latitude coordinate in decimal degrees (WGS 84)
+- Longitude: GPS Longitude coordinate in decimal degrees (WGS 84)
+
+Categorical/text variables include:
+
+- OCCUR_DATE: Date from 2006 to 2024
+- OCCUR_TIME: Time of incident
+- BORO: One of five distinct boroughs in New York City
+- Lon_Lat: Geocoded GPS coordinates for mapping
+- VIC_AGE_GROUP: Approximate age range category for the victim
+- VIC_SEX: Sex description for the victim
+- VIC_RACE: Race description for the victim
+- STATISTICAL_MURDER_FLAG: Flag to indicate the victim's death
+
+``` {r tidy}
+summary(historic_csv)
+```
+
+Rows are grouped by `OCCUR_DATE` to compute three daily metrics:
+
+- The total number of unique incidents per day
+- The total number of victims per day
+- The total number of deaths per day (based on the statistical murder flag)
+
+The `OCCUR_DATE` field is converted into a standard date format (year-month-date) and numerical values for the year and month components are extracted. The first day of each respective month is derived using the `floor_date()` function. The dataset is then filtered to include only the most recent six years (2019-2024) to reduce the influence of outdated records.
+
+For modeling and visualization, the data is further aggregated into yearly and monthly summaries. In the `yearly_counts` dataset, the tibble is reshaped using `pivot_longer()` to represent multiple metrics in a long format. This creates three rows per month to correspond to the three metrics with the associated measurement value in each row. In the `monthly_counts` dataset, a helper column (`TIME_IND`) is created to index months sequentially from 1 to 72. A data integrity check confirms there are no missing values and that the victim counts remain consistent after transformation.
+
+```{r tidy2}
+data <- historic_csv %>%
+  select(INCIDENT_KEY, OCCUR_DATE, OCCUR_TIME, BORO, STATISTICAL_MURDER_FLAG) %>%
+  group_by(OCCUR_DATE) %>%
+  summarize(INCIDENTS = n_distinct(INCIDENT_KEY),
+            VICTIMS = n(),
+            DEATHS = sum(STATISTICAL_MURDER_FLAG == 'true', na.rm = TRUE)
+            ) %>%
+  ungroup() %>%
+  mutate(OCCUR_DATE = mdy(OCCUR_DATE),
+      OCCUR_YEAR = year(OCCUR_DATE),
+      OCCUR_MONTH = month(OCCUR_DATE),
+      OCCUR_MONTH_DATE = floor_date(OCCUR_DATE, "month")
+      ) %>%
+  filter(OCCUR_YEAR > 2018)
+
+yearly_counts <- data %>%
+  group_by(OCCUR_YEAR, OCCUR_MONTH) %>%
+  summarize(INCIDENTS = sum(INCIDENTS, na.rm = TRUE),
+            VICTIMS = sum(VICTIMS, na.rm = TRUE),
+            DEATHS = sum(DEATHS, na.rm = TRUE),
+            .groups = "drop"
+            ) %>%
+  pivot_longer(cols = c(INCIDENTS, VICTIMS, DEATHS),
+               names_to = "Metric",
+               values_to = "Count")
+
+monthly_counts <- data %>%
+  group_by(OCCUR_MONTH_DATE) %>%
+  summarise(VICTIMS = sum(VICTIMS, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(TIME_IND = row_number())
+
+check <- sum(data$VICTIMS)
+check2 <- sum(yearly_counts$Count[yearly_counts$Metric == "VICTIMS"], na.rm = TRUE)
+check3 <- sum(monthly_counts$VICTIMS, na.rm = TRUE)
+if (all(check == check2, check2 == check3)) {cat("All victims counts match across the datasets (Total:",check,")")}
+
+summary(data)
+summary(yearly_counts)
+summary(monthly_counts)
+```
+
+## Analyzing Data
+The first visualization illustrates trends in shooting incidents, total victims and fatalities over time. Monthly values are plotted across the past six years, with blue representing victims, green representing incidents and red representing deaths. The visualization suggests the average number of victims per incident exceeds one, while fatalities represent a smaller proportion of total victims.
+
+``` {r analysis, fig.align = "center"}
+ggplot(yearly_counts, aes(x = OCCUR_MONTH, y = Count, color = Metric)) +
+  geom_line(linewidth = 1) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb,
+                     guide = guide_axis(check.overlap = TRUE)) +
+  facet_wrap(~OCCUR_YEAR, scales = "free_x") +
+  labs(title = "Incident Metrics Over the Years", x = NULL, y = "Monthly Count")
+
+```
+
+To model the number of victims (both lethal and non-lethal) as a function of time, a Poisson regression model (`model_poisson`) is initially considered due to the discrete and non-negative nature of the data. However, the data exhibits overdispersion, with the variance significantly exceeding the mean. As a result, a Negative Binomial Regression model (`model_nb`) is used as an alternative. An `anova()` comparison of the two generalized linear models shows a high residual deviance (1627) for the Poisson model, indicating a poor fit, compared to a substantially lower residual deviance (74) for the Negative Binomial model, indicating an improved fit.
+
+To generate a forecast, a sequence of future time indices is created for the next 12 months. The fitted Negative Binomial model (`model_nb`) is then used to estimate the expected victim counts for these periods.
+
+The second visualization presents observed monthly counts as a scatter plot, fitted model values as a blue line and forecasted values as a red line and points.
+
+
+``` {r modeling, fig.align = "center"}
+model_poisson <- glm(VICTIMS ~ TIME_IND,
+                      family = "poisson",
+                      data = monthly_counts)
+model_poisson
+
+model_nb <- glm.nb(VICTIMS ~ TIME_IND,
+                    data = monthly_counts)
+
+anova(model_poisson, model_nb)
+
+model_nb
+
+forecast <- tibble(TIME_IND = seq(73,84))
+forecast$Prediction <- predict(model_nb, newdata = forecast, type = "response")
+
+ggplot(monthly_counts, aes(x = TIME_IND, y = VICTIMS)) +
+  geom_point() +
+  geom_line(aes(y = fitted(model_nb)), color = "blue") +
+  geom_point(data = forecast, aes(y = Prediction), color = "red") +
+  geom_line(data = forecast, aes(y = Prediction), color = "red") +
+  scale_x_continuous(breaks = seq(1, 85, by = 12), labels = 2019:2026) +
+  labs(title = "Negative Binomial Regression",
+       x = NULL,
+       y = "Number of Victims per month")
+
+```
+
+## Conclusion & Bias Identification
+
+The model indicates a gradual decline in the average number of shooting victims, with an estimated decrease of approximately 1.8% per month. This suggests a downward trend in incident severity over time. However, these results should be interpreted with caution. The model represents a smoothed mathematical average and does not capture the short-term variability or seasonal patterns, such as potential summer spikes. Incorporating seasonality or additional explanatory variables could help improve predictive performance.
+
+This analysis is subject to several methodological limitations and potential biases. One key limitation is oversimplification bias, as changes in victim counts are modeled solely as a function of time, ignoring the complexity of real-world factors. This can be mitigated by clearly acknowledging assumptions, presenting the actual observed data alongside model outputs, and avoiding causal claims.
+
+Additionally, reliance on police-reported data may introduce systemic biases, including under-reporting, variation in policing practices, differences in reporting standards and underlying demographic or social economic influences. These factors may significantly affect the observed patterns and conclusions.
+
+Future research could improve this analysis by incorporating geographic, demographic and seasonal variables, as well as exploring more advanced statistical or machine learning approaches.
+
+## Appendix
+Session information for the environment used in this R markdown document
+```{r session, echo=FALSE}
+sessionInfo()
+```
